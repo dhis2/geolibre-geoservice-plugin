@@ -370,7 +370,7 @@ async function addVectorLayer(collectionId: string): Promise<boolean> {
   const current = () => vectorLoads.get(collectionId) === token && state.ocsUrl === ocsUrl;
   setStatus(`Loading ${collectionId}…`);
   try {
-    const collection = await fetchCollection(ocsUrl, collectionId);
+    const collection = await fetchCollection(collectionHref(collectionId));
     const spec = buildVectorSpec(collection, await fetchVectorStyle(collection));
     if (!current()) {
       setStatus("");
@@ -545,6 +545,13 @@ function startAtFirstPeriod(spec: RenderSpec): void {
   }
 }
 
+/** Where the instance's catalog lists a collection. Every load connects first, which reads the catalog. */
+function collectionHref(id: string): string {
+  const listed = state.collections.find((c) => c.id === id);
+  if (!listed) throw new Error(`'${id}' is not in this instance's catalog`);
+  return listed.href;
+}
+
 // Bumped by every dataset load and by clearing the dataset, so a load that finishes after
 // the user picked another dataset (or the placeholder) does not draw its layer.
 let datasetLoad = 0;
@@ -554,7 +561,7 @@ async function loadDataset(datasetId: string, savedSelector?: Record<string, num
   const token = ++datasetLoad;
   setStatus(`Loading ${datasetId}…`);
   try {
-    const collection = await fetchCollection(state.ocsUrl, datasetId);
+    const collection = await fetchCollection(collectionHref(datasetId));
     if (token !== datasetLoad) return;
     const spec = buildRenderSpec(collection);
     if (savedSelector) applySavedSelector(spec, savedSelector);

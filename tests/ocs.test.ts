@@ -73,6 +73,6 @@ describe("buildRenderSpec", () => {
 
   it("throws when the collection has no zarr asset", () => {
     const noAsset = { ...collection, assets: {} };
-    expect(() => buildRenderSpec(noAsset)).toThrow(/Zarr asset/);
+    expect(() => buildRenderSpec(noAsset)).toThrow(/no Zarr address.*GEOSERVICE_BASE_URL/);
   });
 });

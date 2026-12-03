@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildVectorSpec, fetchCatalog, fetchCollection, isVectorCollection, vectorStyleFromMapLibre } from "../src/ocs";
+import { buildVectorSpec, fetchCatalog, fetchCollection, vectorStyleFromMapLibre } from "../src/ocs";
 
 const BASE = "https://geoservice.dhis2.org/nepal";
 
@@ -42,15 +42,6 @@ const style = {
   ],
 };
 
-describe("isVectorCollection", () => {
-  it("recognises a feature collection by its PMTiles/table metadata", () => {
-    expect(isVectorCollection(districts)).toBe(true);
-  });
-  it("treats anything with a zarr asset as a raster", () => {
-    expect(isVectorCollection({ ...districts, assets: { zarr: { href: "x" } } })).toBe(false);
-  });
-});
-
 describe("vectorStyleFromMapLibre", () => {
   it("reads literal fill and line paint", () => {
     expect(vectorStyleFromMapLibre(style)).toEqual({
@@ -90,45 +81,68 @@ describe("buildVectorSpec", () => {
 describe("fetchCatalog", () => {
   afterEach(() => vi.unstubAllGlobals());
 
-  it("marks the collections /features lists as vector", async () => {
-    const responses: Record<string, unknown> = {
-      [`${BASE}/stac/catalog.json`]: {
-        links: [
-          { rel: "self", href: `${BASE}/stac/catalog.json` },
-          { rel: "child", href: `${BASE}/stac/chirps3_precipitation_monthly/collection.json`, title: "CHIRPS3" },
-          { rel: "child", href: `${BASE}/stac/nepal_districts/collection.json`, title: "Districts" },
-        ],
-      },
-      [`${BASE}/features`]: { kind: "FeatureCollectionList", items: [{ id: "nepal_districts" }] },
-    };
+  // As Open Geo Service writes its catalog: one catalog per kind, each naming its children
+  // relative to itself.
+  const responses: Record<string, unknown> = {
+    [`${BASE}/stac/catalog.json`]: {
+      id: "nepal",
+      links: [
+        { rel: "self", href: "./catalog.json" },
+        { rel: "child", href: "./rasters/catalog.json", title: "Rasters" },
+        { rel: "child", href: "./vectors/catalog.json", title: "Vector datasets" },
+        { rel: "child", href: "./tables/catalog.json", title: "Tables" },
+      ],
+    },
+    [`${BASE}/stac/rasters/catalog.json`]: {
+      id: "rasters",
+      links: [
+        { rel: "parent", href: "../catalog.json" },
+        { rel: "child", href: "./chirps3_precipitation_monthly/collection.json", title: "CHIRPS3" },
+      ],
+    },
+    [`${BASE}/stac/vectors/catalog.json`]: {
+      id: "vectors",
+      links: [{ rel: "child", href: "./nepal_districts/collection.json", title: "Districts" }],
+    },
+    [`${BASE}/stac/tables/catalog.json`]: {
+      id: "tables",
+      links: [{ rel: "child", href: "./rain_districts/collection.json", title: "Rain by district" }],
+    },
+  };
+
+  it("lists the rasters and feature collections of the kind catalogs, by the catalog they are in", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (url: string) => ({ ok: url in responses, status: 200, json: async () => responses[url] })),
+      vi.fn(async (url: string) => ({ ok: url in responses, status: url in responses ? 200 : 404, json: async () => responses[url] })),
     );
     const catalog = await fetchCatalog(`${BASE}/`);
-    expect(catalog.map((c) => [c.id, c.kind])).toEqual([
-      ["chirps3_precipitation_monthly", "raster"],
-      ["nepal_districts", "vector"],
+    // Tables are left out until the plugin draws them.
+    expect(catalog).toEqual([
+      {
+        id: "chirps3_precipitation_monthly",
+        title: "CHIRPS3",
+        href: `${BASE}/stac/rasters/chirps3_precipitation_monthly/collection.json`,
+        kind: "raster",
+      },
+      { id: "nepal_districts", title: "Districts", href: `${BASE}/stac/vectors/nepal_districts/collection.json`, kind: "vector" },
     ]);
   });
 
-  it("lists everything as raster when the instance has no /features route", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) =>
-        url.endsWith("/stac/catalog.json")
-          ? { ok: true, status: 200, json: async () => ({ links: [{ rel: "child", href: `${BASE}/stac/a/collection.json` }] }) }
-          : { ok: false, status: 404, json: async () => ({}) },
-      ),
-    );
-    const catalog = await fetchCatalog(BASE);
-    expect(catalog).toEqual([{ id: "a", title: "a", href: `${BASE}/stac/a/collection.json`, kind: "raster" }]);
-  });
-
-  it("fetches a collection from its collection.json", async () => {
-    const fetchMock = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ id: "a" }) }));
+  it("fetches a collection from its URL, with its hrefs made absolute", async () => {
+    const href = `${BASE}/stac/vectors/nepal_districts/collection.json`;
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ...districts,
+        assets: { tiles: { href: "./nepal_districts.abc.pmtiles" }, style: { href: "./styles/default.json" } },
+        links: [{ rel: "pmtiles", href: "./nepal_districts.abc.pmtiles", "pmtiles:layers": ["features"] }],
+      }),
+    }));
     vi.stubGlobal("fetch", fetchMock);
-    await fetchCollection(`${BASE}/`, "a");
-    expect(fetchMock).toHaveBeenCalledWith(`${BASE}/stac/a/collection.json`);
+    const collection = await fetchCollection(href);
+    expect(fetchMock).toHaveBeenCalledWith(href);
+    expect(collection.assets.style.href).toBe(`${BASE}/stac/vectors/nepal_districts/styles/default.json`);
+    expect(buildVectorSpec(collection).pmtilesHref).toBe(`${BASE}/stac/vectors/nepal_districts/nepal_districts.abc.pmtiles`);
   });
 });

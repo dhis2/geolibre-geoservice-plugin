@@ -22,6 +22,10 @@ Learn more about Open Geo Service: **<https://dhis2.github.io/open-geo-service/>
 Requires GeoLibre 2.4 or later: the plugin draws climate datasets with GeoLibre's own Zarr
 renderer and binds their time axis to GeoLibre's Time Slider.
 
+The plugin reads the instance's STAC catalog. A climate dataset is drawn from the Zarr address
+the catalog lists, which an instance writes only when `GEOSERVICE_BASE_URL` is set, as on a
+hosted instance; boundary layers need no setting.
+
 Download the latest `open-geo-service-<version>.zip` from the
 [**Releases**](https://github.com/dhis2/geolibre-geoservice-plugin/releases) page, then in
 GeoLibre go to **Settings → Manage Plugins → Install from file** and select the zip.
