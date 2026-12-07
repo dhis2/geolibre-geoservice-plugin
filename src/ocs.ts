@@ -51,14 +51,14 @@ export interface DimState {
 
 export interface RenderSpec {
   datasetId: string;
-  zarrHref: string;
+  /** The collection's Icechunk repository, read at the branch holding its published version. */
+  icechunkHref: string;
   variable: string;
   clim: [number, number];
   colormapName: string;
   fillValue: number | null;
   crs: string;
   bounds: [number, number, number, number] | null;
-  zarrVersion: number | null;
   units: string;
   source: string | null;
   temporalResolution: string | null;
@@ -341,11 +341,8 @@ export async function fetchCollection(href: string): Promise<StacJson> {
 /** Turn a STAC collection into a render spec for zarr-layer. */
 export function buildRenderSpec(collection: StacJson): RenderSpec {
   const renders: StacJson = collection.renders?.default ?? {};
-  const zarr: StacJson | undefined = collection.assets?.zarr;
-  if (!zarr?.href) {
-    // An instance lists its /zarr address in the catalog only when GEOSERVICE_BASE_URL is set.
-    throw new Error("This dataset has no Zarr address in the catalog. Set GEOSERVICE_BASE_URL on the instance.");
-  }
+  const icechunk: StacJson | undefined = collection.assets?.icechunk;
+  if (!icechunk?.href) throw new Error("This dataset has no Icechunk repository in the catalog.");
 
   const clim: [number, number] = Array.isArray(renders.rescale?.[0])
     ? (renders.rescale[0] as [number, number])
@@ -376,7 +373,6 @@ export function buildRenderSpec(collection: StacJson): RenderSpec {
     Array.isArray(rawBbox) && rawBbox.length === 4 && rawBbox.every((n) => typeof n === "number")
       ? [rawBbox[0], rawBbox[1], rawBbox[2], rawBbox[3]]
       : null;
-  const zarrVersion: number | null = zarr["zarr:zarr_format"] ?? null;
   // Units come from the datacube-standard cube:variables[<var>].unit.
   const units: string = collection["cube:variables"]?.[variable]?.unit ?? "";
   const keywords: string[] = Array.isArray(collection.keywords) ? collection.keywords : [];
@@ -384,5 +380,5 @@ export function buildRenderSpec(collection: StacJson): RenderSpec {
     keywords.find((k) => k !== "zarr" && k !== "stac" && k !== variable && k !== collection.id) ?? null;
   const temporalResolution = temporalResolutionLabel(dimensions);
 
-  return { datasetId: collection.id, zarrHref: zarr.href, variable, clim, colormapName, fillValue, crs, bounds, zarrVersion, units, source, temporalResolution, dims };
+  return { datasetId: collection.id, icechunkHref: icechunk.href, variable, clim, colormapName, fillValue, crs, bounds, units, source, temporalResolution, dims };
 }

@@ -33,7 +33,10 @@ export interface GeoLibreZarrLayerOptions {
   crs?: string;
   proj4?: string;
   bounds?: [number, number, number, number];
+  /** Request headers; not sent when reading an Icechunk repository. */
   headers?: Record<string, string>;
+  /** Read the URL as an Icechunk repository at this branch, `main` by default (GeoLibre #3831, 3.13+). */
+  icechunk?: { branch?: string };
   /** Insert the new layer directly beneath the layer with this id (GeoLibre #3140). */
   beforeLayerId?: string;
 }

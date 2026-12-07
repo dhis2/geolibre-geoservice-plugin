@@ -126,14 +126,14 @@ function nativeName(spec: RenderSpec): string {
 
 /** Map our render spec + live style into GeoLibre's native addZarrLayer options. */
 function buildZarrOptions(spec: RenderSpec): GeoLibreZarrLayerOptions {
-  const zarrVersion = spec.zarrVersion === 2 || spec.zarrVersion === 3 ? spec.zarrVersion : undefined;
   return {
     variable: spec.variable,
     selector: { ...state.selector },
     clim: state.style.clim,
     colormap: buildColormap(state.style.colormapName),
     opacity: state.style.opacity,
-    ...(zarrVersion != null ? { zarrVersion } : {}),
+    // Open Geo Service publishes a dataset's current version on the repository's main branch.
+    icechunk: { branch: "main" },
     ...(spec.crs ? { crs: spec.crs } : {}),
     ...(spec.bounds ? { bounds: spec.bounds } : {}),
     ...(lowestVectorLayerId() ? { beforeLayerId: lowestVectorLayerId() } : {}),
@@ -289,7 +289,7 @@ async function rebuildNative(): Promise<void> {
     state.temporalDetach();
     state.temporalDetach = null;
   }
-  state.nativeLayerId = await app.addZarrLayer(nativeName(spec), spec.zarrHref, buildZarrOptions(spec));
+  state.nativeLayerId = await app.addZarrLayer(nativeName(spec), spec.icechunkHref, buildZarrOptions(spec));
   bindToTimeSlider(spec, state.nativeLayerId);
   keepVectorsOnTop(state.nativeLayerId);
 }
@@ -308,7 +308,7 @@ async function renderLayer(
     return false;
   }
   if (!app.addZarrLayer) {
-    setStatus("Climate datasets need GeoLibre 2.4 or later.", true);
+    setStatus("Climate datasets need GeoLibre 3.13 or later.", true);
     return false;
   }
   removeLayer();
@@ -316,10 +316,10 @@ async function renderLayer(
   state.selector = {};
   for (const d of spec.dims) state.selector[d.key] = d.index;
 
-  // Render through the host's own zarr-layer (GeoLibre 2.4+, #1447): native Layers and
+  // Render through the host's own zarr-layer (GeoLibre 2.4+, #1447; Icechunk 3.13+, #3831): native Layers and
   // Style-panel integration, CRS from proj4, and no second copy of the renderer and its
   // WebAssembly codecs in this bundle.
-  state.nativeLayerId = await app.addZarrLayer(nativeName(spec), spec.zarrHref, buildZarrOptions(spec));
+  state.nativeLayerId = await app.addZarrLayer(nativeName(spec), spec.icechunkHref, buildZarrOptions(spec));
   if (!isCurrent()) {
     removeLayer();
     return false;
