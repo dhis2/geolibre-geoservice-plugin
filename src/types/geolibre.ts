@@ -142,6 +142,7 @@ export interface GeoLibreMapLike {
   removeLayer: (id: string) => void;
   getLayer: (id: string) => unknown;
   getPaintProperty?: (layerId: string, name: string) => unknown;
+  setPaintProperty?: (layerId: string, name: string, value: unknown) => void;
   moveLayer?: (id: string, beforeId?: string) => void;
   getStyle?: () => { layers?: Array<{ id: string; type: string }> };
   getBounds?: () => { toArray: () => [[number, number], [number, number]] };

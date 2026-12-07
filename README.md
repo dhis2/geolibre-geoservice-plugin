@@ -10,6 +10,10 @@ Learn more about Open Geo Service: **<https://dhis2.github.io/open-geo-service/>
 
 - Point at any OCS instance and browse its published datasets.
 - Render a climate dataset (GeoZarr) as a map layer, listed in GeoLibre's Layers panel.
+- Draw a table dataset, such as precipitation per district and month, as a choropleth: each
+  feature of the collection it reports on is coloured by its value for one period, in the
+  colours OCS publishes for the table. Where the rows hold several of something (a class, a
+  value column, a feature collection), a dropdown in the panel chooses.
 - Overlay the instance's boundary layers (OCS feature collections, such as country,
   provinces and districts) as outlines on top of the climate data, drawn by GeoLibre from
   their PMTiles archives in the line colour OCS publishes. Each boundary layer is a separate
@@ -33,10 +37,11 @@ GeoLibre go to **Settings → Manage Plugins → Install from file** and select 
 2. In the panel, enter your OCS instance URL and click **Connect** — the map frames the
    instance's region. To try the plugin without your own instance, click **Try Nepal demo**,
    which connects to the public demo at <https://geoservice.dhis2.org/nepal>.
-3. Pick a dataset to draw it as a layer.
+3. Pick a dataset to draw it as a layer. Tables are listed after the rasters; a table is
+   listed when its rows each name a feature, a period and a value.
 4. Tick one or more layers under **Vector data** to draw them on the map.
 5. Step through periods with the **time slider** at the bottom of the map, and adjust the
-   **colormap** and **value range** in the panel.
+   **colormap** and **value range** of a raster in the panel.
 
 A link that opens GeoLibre with the demo, monthly precipitation anomalies and Nepal's
 districts:

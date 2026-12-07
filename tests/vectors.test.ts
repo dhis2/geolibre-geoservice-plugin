@@ -110,13 +110,12 @@ describe("fetchCatalog", () => {
     },
   };
 
-  it("lists the rasters and feature collections of the kind catalogs, by the catalog they are in", async () => {
+  it("lists the rasters, feature collections and tables of the kind catalogs, by the catalog they are in", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => ({ ok: url in responses, status: url in responses ? 200 : 404, json: async () => responses[url] })),
     );
     const catalog = await fetchCatalog(`${BASE}/`);
-    // Tables are left out until the plugin draws them.
     expect(catalog).toEqual([
       {
         id: "chirps3_precipitation_monthly",
@@ -125,6 +124,7 @@ describe("fetchCatalog", () => {
         kind: "raster",
       },
       { id: "nepal_districts", title: "Districts", href: `${BASE}/stac/vectors/nepal_districts/collection.json`, kind: "vector" },
+      { id: "rain_districts", title: "Rain by district", href: `${BASE}/stac/tables/rain_districts/collection.json`, kind: "table" },
     ]);
   });
 

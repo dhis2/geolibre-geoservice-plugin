@@ -6,13 +6,13 @@
 // STAC/JSON documents are dynamic; type them loosely at the boundary.
 type StacJson = Record<string, any>;
 
-export type CollectionKind = "raster" | "vector";
+export type CollectionKind = "raster" | "vector" | "table";
 
 export interface OcsCollectionSummary {
   id: string;
   title: string;
   href: string;
-  /** Raster (GeoZarr) dataset or vector feature collection (GeoParquet + PMTiles). */
+  /** Raster dataset (Icechunk), vector feature collection (GeoParquet + PMTiles) or table dataset. */
   kind: CollectionKind;
 }
 
@@ -209,8 +209,8 @@ export async function fetchInstanceExtent(ocsUrl: string): Promise<InstanceExten
 }
 
 /** What the collections a catalog lists are, by the catalog's id: Open Geo Service groups its
- * collections into a `rasters`, a `vectors` and a `tables` catalog. Tables are not drawn yet. */
-const CATALOG_KINDS: Record<string, CollectionKind> = { rasters: "raster", vectors: "vector" };
+ * collections into a `rasters`, a `vectors` and a `tables` catalog. */
+const CATALOG_KINDS: Record<string, CollectionKind> = { rasters: "raster", vectors: "vector", tables: "table" };
 
 /** A document's `child` links, each href resolved against the document's own URL: a written
  * catalog names its children relative to itself. */
@@ -228,7 +228,7 @@ function collectionIdFromHref(href: string): string {
   return decodeURIComponent(segments.pop() ?? "");
 }
 
-/** Fetch the instance's published rasters and feature collections from its STAC catalog,
+/** Fetch the instance's published rasters, feature collections and tables from its STAC catalog,
  * `<ocsUrl>/stac/catalog.json`, which links one catalog per kind. A collection's kind is the
  * catalog it is listed in, so no collection is fetched until it is chosen. */
 export async function fetchCatalog(ocsUrl: string): Promise<OcsCollectionSummary[]> {
