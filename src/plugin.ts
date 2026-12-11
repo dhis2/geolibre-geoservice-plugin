@@ -14,6 +14,28 @@ import {
   type VectorSpec,
   type VectorStyle,
 } from "./ocs";
+import { pmtilesNativeLayerIds, TableLayer } from "./table-layer";
+import {
+  choicesOf,
+  classNames,
+  collectionsOf,
+  colorExpression,
+  columnMeanings,
+  featureIdProperty,
+  fetchRows,
+  isMappable,
+  periodsOf,
+  tableColours,
+  valueRange,
+  valuesByFeature,
+  valueScale,
+  valueUnit,
+  type Cell,
+  type Choice,
+  type Meanings,
+  type Row,
+  type Selection,
+} from "./tables";
 import type { GeoLibreAppAPI, GeoLibrePlugin, GeoLibreTimeGranularity, GeoLibreZarrLayerOptions } from "./types/geolibre";
 
 const PLUGIN_ID = "open-geo-service";
@@ -24,6 +46,25 @@ const FEATURES_PARAM = "features";
 // The public Open Geo Service demo (Nepal), offered as a one-click way to try the plugin.
 const DEMO_URL = "https://geoservice.dhis2.org/nepal";
 
+/** A table dataset on the map: its rows, read once, and the choices a reader steps through. */
+interface TableView {
+  id: string;
+  title: string;
+  collection: Record<string, any>;
+  rows: Row[];
+  meanings: Meanings;
+  periods: { start: Cell; label: string }[];
+  collections: Cell[];
+  choices: Choice[];
+  /** The period slider, then a dropdown for each other choice (collection, value column, class). */
+  dims: DimState[];
+  colours: string[];
+  layer: TableLayer;
+  /** The feature collection drawn, and the tile property its features are identified by. */
+  drawn: { collection: Cell; idProperty: string } | null;
+  legend: { range: [number, number]; units: string } | null;
+}
+
 interface PluginState {
   app?: GeoLibreAppAPI;
   ocsUrl: string;
@@ -31,6 +72,9 @@ interface PluginState {
   instanceExtent: InstanceExtent | null;
   datasetId: string | null;
   spec: RenderSpec | null;
+  /** The table dataset shown instead of a raster, if any. */
+  table: TableView | null;
+  /** The step chosen on each dimension of the raster or table shown, by dimension key. */
   selector: Record<string, number>;
   nativeLayerId: string | null; // id returned by app.addZarrLayer
   temporalDetach: (() => void) | null; // unbinds the layer from the native Time Slider (#1448)
@@ -56,6 +100,7 @@ const state: PluginState = {
   instanceExtent: null,
   datasetId: null,
   spec: null,
+  table: null,
   selector: {},
   nativeLayerId: null,
   temporalDetach: null,
@@ -121,19 +166,19 @@ function setStatus(msg: string, isError = false): void {
 // --- rendering --------------------------------------------------------------
 
 function nativeName(spec: RenderSpec): string {
-  return `OCS: ${spec.datasetId}`;
+  return `OCS: ${spec.title}`;
 }
 
 /** Map our render spec + live style into GeoLibre's native addZarrLayer options. */
 function buildZarrOptions(spec: RenderSpec): GeoLibreZarrLayerOptions {
-  const zarrVersion = spec.zarrVersion === 2 || spec.zarrVersion === 3 ? spec.zarrVersion : undefined;
   return {
     variable: spec.variable,
     selector: { ...state.selector },
     clim: state.style.clim,
     colormap: buildColormap(state.style.colormapName),
     opacity: state.style.opacity,
-    ...(zarrVersion != null ? { zarrVersion } : {}),
+    // Open Geo Service publishes a dataset's current version on the repository's main branch.
+    icechunk: { branch: "main" },
     ...(spec.crs ? { crs: spec.crs } : {}),
     ...(spec.bounds ? { bounds: spec.bounds } : {}),
     ...(lowestVectorLayerId() ? { beforeLayerId: lowestVectorLayerId() } : {}),
@@ -165,17 +210,9 @@ function removeLayer(): void {
     state.temporalDetach();
     state.temporalDetach = null;
   }
-  const map = state.app?.getMap?.();
-  if (state.nativeLayerId) {
-    if (map) {
-      try {
-        map.removeLayer(state.nativeLayerId);
-      } catch {
-        /* already gone */
-      }
-    }
-    state.app?.unregisterExternalNativeLayer?.(state.nativeLayerId);
-  }
+  // GeoLibre's Zarr control takes the layer off the map; removing it there first makes the control's
+  // own removal fail with a map error in Diagnostics.
+  if (state.nativeLayerId) state.app?.removeLayer?.(state.nativeLayerId);
   state.nativeLayerId = null;
 }
 
@@ -275,21 +312,9 @@ async function rebuildNative(): Promise<void> {
   const app = state.app;
   const spec = state.spec;
   if (!app?.addZarrLayer || !spec) return;
-  const map = app.getMap?.();
-  if (state.nativeLayerId && map) {
-    try {
-      map.removeLayer(state.nativeLayerId);
-    } catch {
-      /* already gone */
-    }
-    app.unregisterExternalNativeLayer?.(state.nativeLayerId);
-  }
-  // The rebuild mints a new layer id, so re-bind it to the Time Slider (#1448).
-  if (state.temporalDetach) {
-    state.temporalDetach();
-    state.temporalDetach = null;
-  }
-  state.nativeLayerId = await app.addZarrLayer(nativeName(spec), spec.zarrHref, buildZarrOptions(spec));
+  // The rebuild mints a new layer id, so it is re-bound to the Time Slider below (#1448).
+  removeLayer();
+  state.nativeLayerId = await app.addZarrLayer(nativeName(spec), spec.icechunkHref, buildZarrOptions(spec));
   bindToTimeSlider(spec, state.nativeLayerId);
   keepVectorsOnTop(state.nativeLayerId);
 }
@@ -308,7 +333,7 @@ async function renderLayer(
     return false;
   }
   if (!app.addZarrLayer) {
-    setStatus("Climate datasets need GeoLibre 2.4 or later.", true);
+    setStatus("Climate datasets need GeoLibre 3.13 or later.", true);
     return false;
   }
   removeLayer();
@@ -316,10 +341,10 @@ async function renderLayer(
   state.selector = {};
   for (const d of spec.dims) state.selector[d.key] = d.index;
 
-  // Render through the host's own zarr-layer (GeoLibre 2.4+, #1447): native Layers and
+  // Render through the host's own zarr-layer (GeoLibre 2.4+, #1447; Icechunk 3.13+, #3831): native Layers and
   // Style-panel integration, CRS from proj4, and no second copy of the renderer and its
   // WebAssembly codecs in this bundle.
-  state.nativeLayerId = await app.addZarrLayer(nativeName(spec), spec.zarrHref, buildZarrOptions(spec));
+  state.nativeLayerId = await app.addZarrLayer(nativeName(spec), spec.icechunkHref, buildZarrOptions(spec));
   if (!isCurrent()) {
     removeLayer();
     return false;
@@ -339,14 +364,6 @@ async function renderLayer(
 
 function vectorLayerId(collectionId: string): string {
   return `ocs-features-${collectionId}`;
-}
-
-/** GeoLibre's native PMTiles layer ids: one fill, line and circle layer per source layer,
- * named the way the host's layer sync expects (`pmtilesNativeLayerIds` in GeoLibre). */
-function pmtilesNativeLayerIds(sourceId: string, sourceLayers: string[]): string[] {
-  return sourceLayers.flatMap((sl) =>
-    ["fill", "line", "circle"].map((kind) => `${sourceId}-${encodeURIComponent(sl).replaceAll("%", "_")}-${kind}`),
-  );
 }
 
 /** Draw a feature collection from its PMTiles archive. GeoLibre renders it natively: the
@@ -370,8 +387,9 @@ async function addVectorLayer(collectionId: string): Promise<boolean> {
   const current = () => vectorLoads.get(collectionId) === token && state.ocsUrl === ocsUrl;
   setStatus(`Loading ${collectionId}…`);
   try {
-    const collection = await fetchCollection(ocsUrl, collectionId);
-    const spec = buildVectorSpec(collection, await fetchVectorStyle(collection));
+    const collection = await fetchCollection(collectionHref(collectionId));
+    // The written collection's id is kind-prefixed (vectors/<id>); keep the catalog's, which removal uses.
+    const spec = { ...buildVectorSpec(collection, await fetchVectorStyle(collection)), id: collectionId };
     if (!current()) {
       setStatus("");
       return false;
@@ -379,7 +397,7 @@ async function addVectorLayer(collectionId: string): Promise<boolean> {
     vectorLoads.delete(collectionId);
     registerVectorLayer(spec);
     state.vectors.set(collectionId, spec);
-    if (!state.spec && spec.bbox && app.fitBounds && shouldFitToDataset()) app.fitBounds(spec.bbox);
+    if (!state.spec && !state.table && spec.bbox && app.fitBounds && shouldFitToDataset()) app.fitBounds(spec.bbox);
     setStatus("");
     return true;
   } catch (err) {
@@ -527,8 +545,8 @@ function shouldFitToDataset(): boolean {
  * state.selector (and the panel controls read `dim.index`), so applying it here is what
  * makes a restored project open at the saved step. Keys absent from the current store, or
  * indices out of range, are ignored — a saved project may predate a dataset change. */
-function applySavedSelector(spec: RenderSpec, saved: Record<string, number>): void {
-  for (const dim of spec.dims) {
+function applySavedSelector(dims: DimState[], saved: Record<string, number>): void {
+  for (const dim of dims) {
     const v = saved[dim.key];
     if (typeof v === "number" && Number.isInteger(v) && v >= 0 && v < dim.count) {
       dim.index = v;
@@ -539,10 +557,22 @@ function applySavedSelector(spec: RenderSpec, saved: Record<string, number>): vo
 /** GeoLibre's Time Slider opens on the first period (so play runs forward from the start).
  * Draw that period from the outset; starting at the latest would render it once and then
  * jump to the first as soon as the slider binds, which shows as a flash. */
-function startAtFirstPeriod(spec: RenderSpec): void {
-  for (const dim of spec.dims) {
+function startAtFirstPeriod(dims: DimState[]): void {
+  for (const dim of dims) {
     if (dim.isTemporal) dim.index = 0;
   }
+}
+
+/** Where the instance's catalog lists a collection. Every load connects first, which reads the catalog. */
+/** A collection's title from the catalog, or its id when the catalog does not list it. */
+function listedTitle(id: unknown): string {
+  return state.collections.find((c) => c.id === String(id))?.title ?? String(id ?? "");
+}
+
+function collectionHref(id: string): string {
+  const listed = state.collections.find((c) => c.id === id);
+  if (!listed) throw new Error(`'${id}' is not in this instance's catalog`);
+  return listed.href;
 }
 
 // Bumped by every dataset load and by clearing the dataset, so a load that finishes after
@@ -551,23 +581,24 @@ let datasetLoad = 0;
 
 async function loadDataset(datasetId: string, savedSelector?: Record<string, number>): Promise<void> {
   if (!state.ocsUrl) return;
+  if (state.collections.find((c) => c.id === datasetId)?.kind === "table") {
+    return loadTable(datasetId, savedSelector);
+  }
   const token = ++datasetLoad;
   setStatus(`Loading ${datasetId}…`);
   try {
-    const collection = await fetchCollection(state.ocsUrl, datasetId);
+    const collection = await fetchCollection(collectionHref(datasetId));
     if (token !== datasetLoad) return;
     const spec = buildRenderSpec(collection);
-    if (savedSelector) applySavedSelector(spec, savedSelector);
-    else if (state.app?.registerTemporalLayer) startAtFirstPeriod(spec);
+    if (savedSelector) applySavedSelector(spec.dims, savedSelector);
+    else if (state.app?.registerTemporalLayer) startAtFirstPeriod(spec.dims);
     const bbox = collection.extent?.spatial?.bbox?.[0] ?? null;
+    removeTable();
     state.datasetId = datasetId;
     state.spec = spec;
     state.style = { colormapName: spec.colormapName, clim: spec.clim, opacity: 1 };
     if (!(await renderLayer(spec, bbox, () => token === datasetLoad))) return;
-    renderMeta(spec);
-    renderDimControls(spec);
-    renderLegend(spec);
-    renderStyleControls(spec);
+    renderRasterPanel(spec);
     panel?.datasetSection.classList.remove("ocs-hidden");
     setStatus("");
   } catch (err) {
@@ -575,15 +606,32 @@ async function loadDataset(datasetId: string, savedSelector?: Record<string, num
   }
 }
 
-/** Drop the raster layer and hide its panel section, e.g. when the placeholder is chosen. */
+/** Drop the raster or table layer and hide its panel section, e.g. when the placeholder is chosen. */
 function clearDataset(): void {
   datasetLoad++; // cancels a load still in flight
   removeLayer();
+  removeTable();
   state.datasetId = null;
   state.spec = null;
   state.selector = {};
   panel?.datasetSection.classList.add("ocs-hidden");
   if (panel) panel.collectionSelect.value = "";
+}
+
+/** Leave out the tables that cannot be drawn on a map: those whose rows do not each name a
+ * feature, a period and a value, and those this plugin may not read (it does not sign in). */
+async function withoutUndrawableTables(collections: OcsCollectionSummary[]): Promise<OcsCollectionSummary[]> {
+  const drawable = await Promise.all(
+    collections.map(async (c) => {
+      if (c.kind !== "table") return true;
+      try {
+        return isMappable(columnMeanings(await fetchCollection(c.href)));
+      } catch {
+        return false;
+      }
+    }),
+  );
+  return collections.filter((_, i) => drawable[i]);
 }
 
 async function connect(ocsUrl: string): Promise<void> {
@@ -600,10 +648,11 @@ async function connect(ocsUrl: string): Promise<void> {
   }
   setStatus("Connecting…");
   try {
-    const [collections, extent] = await Promise.all([
+    const [listed, extent] = await Promise.all([
       fetchCatalog(state.ocsUrl),
       fetchInstanceExtent(state.ocsUrl),
     ]);
+    const collections = await withoutUndrawableTables(listed);
     state.collections = collections;
     state.instanceExtent = extent;
     renderCollectionOptions();
@@ -611,13 +660,252 @@ async function connect(ocsUrl: string): Promise<void> {
     // Frame the instance extent up front, before any dataset is selected.
     if (extent && state.app?.fitBounds) state.app.fitBounds(extent.bbox);
     const where = extent?.name ? `${extent.name} — ` : "";
-    const rasters = collections.filter((c) => c.kind === "raster").length;
-    const vectors = collections.length - rasters;
-    const parts = [`${rasters} datasets`, ...(vectors ? [`${vectors} boundary layers`] : [])];
+    const count = (kind: OcsCollectionSummary["kind"]) => collections.filter((c) => c.kind === kind).length;
+    const tables = count("table");
+    const vectors = count("vector");
+    const parts = [
+      `${count("raster")} datasets`,
+      ...(tables ? [`${tables} tables`] : []),
+      ...(vectors ? [`${vectors} boundary layers`] : []),
+    ];
     setStatus(collections.length ? `${where}${parts.join(", ")}` : `${where}no published datasets`);
   } catch (err) {
     setStatus(`Could not reach ${state.ocsUrl}/stac/catalog.json: ${(err as Error).message}`, true);
   }
+}
+
+// --- table datasets ---------------------------------------------------------
+
+const TABLE_LAYER_ID = "ocs-table";
+// A feature the selection holds no value for shows through; a point stays visible in grey.
+const NO_VALUE_FILL = "rgba(0, 0, 0, 0)";
+const NO_VALUE_CIRCLE = "#999999";
+
+/** The rasters a table was computed from: its `derived_from` links that lead to a datacube. One
+ * that cannot be read is left out, so a table is drawn without its class names rather than not at all. */
+async function sourceRasters(collection: Record<string, any>): Promise<Record<string, any>[]> {
+  const links: Array<Record<string, any>> = Array.isArray(collection.links) ? collection.links : [];
+  const read = await Promise.all(
+    links
+      .filter((l) => l.rel === "derived_from" && typeof l.href === "string")
+      .map((l) => fetchCollection(l.href).catch(() => null)),
+  );
+  return read.filter((r): r is Record<string, any> => Boolean(r?.["cube:dimensions"] && r["cube:variables"]));
+}
+
+function columnLabel(name: string): string {
+  return name.charAt(0).toUpperCase() + name.slice(1).replace(/_/g, " ");
+}
+
+/** The Time Slider's stepping for a table's periods, from how the rows label them. */
+function granularityForLabel(label: string | undefined): GeoLibreTimeGranularity | undefined {
+  if (!label) return undefined;
+  if (/^\d{4}$/.test(label)) return "year";
+  if (/^\d{4}-\d{2}$/.test(label)) return "month";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(label)) return "day";
+  return undefined;
+}
+
+function dropdown(key: string, label: string, steps: Array<string | number>): DimState {
+  return { key, label, control: "dropdown", steps, count: steps.length, index: 0, isTemporal: false };
+}
+
+/** Show a table dataset: every row is read once, and each feature of the collection the rows
+ * report on is coloured by its value for one period and one value of each other choice. */
+async function loadTable(datasetId: string, savedSelector?: Record<string, number>): Promise<void> {
+  const app = state.app;
+  if (!app?.registerExternalNativeLayer || !app.getMap?.()) {
+    setStatus("GeoLibre map is not available.", true);
+    return;
+  }
+  const token = ++datasetLoad;
+  setStatus(`Loading ${datasetId}…`);
+  try {
+    const collection = await fetchCollection(collectionHref(datasetId));
+    const meanings = columnMeanings(collection);
+    if (!isMappable(meanings)) {
+      throw new Error("its rows do not each name a feature, a period and a value, so it cannot be drawn on a map");
+    }
+    const [rows, names] = await Promise.all([
+      fetchRows(state.ocsUrl, datasetId),
+      sourceRasters(collection).then(classNames),
+    ]);
+    if (token !== datasetLoad) return;
+    const periods = periodsOf(rows, meanings);
+    const collections = collectionsOf(rows, meanings);
+    if (!periods.length || !collections.length) throw new Error("the table has no rows to draw yet");
+    const choices = choicesOf(rows, meanings);
+    const dims: DimState[] = [
+      {
+        key: "period",
+        label: "Period",
+        control: "slider",
+        steps: periods.map((p) => p.label),
+        count: periods.length,
+        index: periods.length - 1,
+        isTemporal: true,
+      },
+      ...(collections.length > 1 ? [dropdown("collection", "Feature collection", collections.map(listedTitle))] : []),
+      ...(meanings.values.length > 1 ? [dropdown("value", "Value", meanings.values)] : []),
+      // A class code reads as its name, from the categorical raster the table was computed from.
+      ...choices.map((choice) =>
+        dropdown(
+          `choice:${choice.column}`,
+          columnLabel(choice.column),
+          choice.values.map((v) => (v === null ? "(none)" : (names.get(String(v)) ?? v))),
+        ),
+      ),
+    ];
+    if (savedSelector) applySavedSelector(dims, savedSelector);
+    else if (app.registerTemporalLayer) startAtFirstPeriod(dims);
+
+    removeLayer();
+    removeTable();
+    state.spec = null;
+    state.datasetId = datasetId;
+    const title = state.collections.find((c) => c.id === datasetId)?.title ?? datasetId;
+    const view: TableView = {
+      id: datasetId,
+      title,
+      collection,
+      rows,
+      meanings,
+      periods,
+      collections,
+      choices,
+      dims,
+      colours: tableColours(collection),
+      layer: new TableLayer(app, TABLE_LAYER_ID),
+      drawn: null,
+      legend: null,
+    };
+    state.table = view;
+    state.selector = Object.fromEntries(dims.map((d) => [d.key, d.index]));
+    if (!(await selectTable(view, () => token === datasetLoad && state.table === view))) return;
+    bindTableToTimeSlider(view);
+    renderTablePanel(view);
+    panel?.datasetSection.classList.remove("ocs-hidden");
+    setStatus("");
+  } catch (err) {
+    if (token === datasetLoad) setStatus(`Failed to load ${datasetId}: ${(err as Error).message}`, true);
+  }
+}
+
+function tableSelection(view: TableView): Selection {
+  const at = (key: string) => view.dims.find((d) => d.key === key)?.index ?? 0;
+  return {
+    period: view.periods[at("period")]?.start ?? null,
+    collection: view.collections[at("collection")] ?? null,
+    value: view.meanings.values[at("value")] ?? "",
+    choices: Object.fromEntries(
+      view.choices.map((choice) => [choice.column, choice.values[at(`choice:${choice.column}`)] ?? null]),
+    ),
+  };
+}
+
+/** Draw the selection: the feature collection it reports on, when another than the one drawn,
+ * and the colours of its values. False when `isCurrent` says the user moved on meanwhile. */
+async function selectTable(view: TableView, isCurrent: () => boolean = () => state.table === view): Promise<boolean> {
+  const selection = tableSelection(view);
+  if (selection.collection !== view.drawn?.collection) {
+    const collectionId = String(selection.collection);
+    if (!state.collections.some((c) => c.kind === "vector" && c.id === collectionId)) {
+      throw new Error(`the feature collection "${collectionId}" this table reports on is not published`);
+    }
+    const features = await fetchCollection(collectionHref(collectionId));
+    const idProperty = featureIdProperty(features);
+    if (!idProperty) {
+      throw new Error(`the feature collection "${collectionId}" does not say which property identifies a feature`);
+    }
+    const spec = buildVectorSpec(features, await fetchVectorStyle(features));
+    if (!isCurrent()) return false;
+    view.layer.draw(spec, `OCS: ${view.title}`, lowestVectorLayerId());
+    keepVectorsOnTop(TABLE_LAYER_ID);
+    if (!view.drawn && spec.bbox && state.app?.fitBounds && shouldFitToDataset()) state.app.fitBounds(spec.bbox);
+    view.drawn = { collection: selection.collection, idProperty };
+  }
+  const idProperty = view.drawn?.idProperty ?? "";
+  const byFeature = valuesByFeature(view.rows, view.meanings, selection);
+  const range = valueRange(view.rows, view.meanings, selection) ?? [0, 1];
+  const colour = valueScale(view.colours, range);
+  view.layer.setColours(
+    colorExpression(idProperty, byFeature, colour, NO_VALUE_FILL),
+    colorExpression(idProperty, byFeature, colour, NO_VALUE_CIRCLE),
+  );
+  view.legend = { range, units: valueUnit(view.collection, view.rows, view.meanings, selection.value) };
+  return true;
+}
+
+/** Redraw after a control changed, reporting a collection that cannot be drawn in the panel. */
+function reselectTable(view: TableView): void {
+  state.selector = Object.fromEntries(view.dims.map((d) => [d.key, d.index]));
+  selectTable(view)
+    .then((drawn) => {
+      if (!drawn || state.table !== view) return;
+      renderTablePanel(view);
+      setStatus("");
+    })
+    .catch((err) => {
+      if (state.table !== view) return;
+      // The map shows what the controls say: nothing of the collection drawn before.
+      view.layer.remove();
+      view.drawn = null;
+      setStatus(`Cannot draw this selection: ${(err as Error).message}`, true);
+    });
+}
+
+/** Step the table's periods from GeoLibre's Time Slider, as a raster's time axis is. */
+function bindTableToTimeSlider(view: TableView): void {
+  const app = state.app;
+  const period = view.dims.find((d) => d.key === "period");
+  if (!app?.registerTemporalLayer || !period || period.count < 2) return;
+  const starts = view.periods.map((p) => String(p.start));
+  const granularity = granularityForLabel(view.periods[0]?.label);
+  state.temporalDetach = app.registerTemporalLayer(
+    TABLE_LAYER_ID,
+    {
+      dimension: "period",
+      getTimeValues: () => starts,
+      setTime: (date) => {
+        const index = nearestTimeIndex(starts, date);
+        if (index < 0 || index === period.index || state.table !== view) return;
+        period.index = index;
+        reselectTable(view);
+      },
+      ...(granularity ? { granularity, displayUnits: [granularity] } : {}),
+    },
+    { bind: true },
+  );
+}
+
+function removeTable(): void {
+  const view = state.table;
+  if (!view) return;
+  if (state.temporalDetach) {
+    state.temporalDetach();
+    state.temporalDetach = null;
+  }
+  view.layer.remove();
+  state.table = null;
+}
+
+function renderTablePanel(view: TableView): void {
+  const selection = tableSelection(view);
+  renderMeta([
+    // The built-in schema's column is just "value": naming it says nothing the title does not.
+    ...(selection.value === "value" ? [] : [["Value", columnLabel(selection.value)] as [string, string]]),
+    ["Units", view.legend?.units ?? ""],
+    ["Feature collection", listedTitle(selection.collection)],
+    ["Periods", `${view.periods[0]?.label} – ${view.periods[view.periods.length - 1]?.label}`],
+  ]);
+  renderDimControls(view.dims, (_dim, _index, sliding) => {
+    window.clearTimeout(_selectDebounce);
+    if (sliding) _selectDebounce = window.setTimeout(() => reselectTable(view), 120);
+    else reselectTable(view);
+  });
+  if (view.legend) renderLegend(view.colours, view.legend.range, view.legend.units);
+  // A table's colours are decided by Open Geo Service, so there is no colormap or range to set.
+  panel?.styleControls.replaceChildren();
 }
 
 // --- panel sub-renders ------------------------------------------------------
@@ -629,13 +917,25 @@ function renderCollectionOptions(): void {
   const placeholder = el("option", undefined, "Select a dataset…");
   placeholder.value = "";
   sel.appendChild(placeholder);
-  for (const c of state.collections.filter((x) => x.kind === "raster")) {
-    const opt = el("option", undefined, c.title);
-    opt.value = c.id;
-    sel.appendChild(opt);
+  const rasters = state.collections.filter((x) => x.kind === "raster");
+  const tables = state.collections.filter((x) => x.kind === "table");
+  // Tables are grouped apart only when there are any, so a raster-only instance lists as before.
+  const groups: Array<[string | null, OcsCollectionSummary[]]> = tables.length
+    ? [["Rasters", rasters], ["Tables", tables]]
+    : [[null, rasters]];
+  for (const [label, members] of groups) {
+    if (members.length === 0) continue;
+    const host = label ? el("optgroup") : sel;
+    if (label) (host as HTMLOptGroupElement).label = label;
+    for (const c of members) {
+      const opt = el("option", undefined, c.title);
+      opt.value = c.id;
+      host.appendChild(opt);
+    }
+    if (host !== sel) sel.appendChild(host);
   }
   sel.value = state.datasetId ?? "";
-  sel.disabled = !state.collections.some((c) => c.kind === "raster");
+  sel.disabled = rasters.length + tables.length === 0;
 }
 
 /** One checkbox per feature collection; each toggles its own vector layer. */
@@ -667,33 +967,53 @@ function renderVectorOptions(): void {
   }
 }
 
-function renderMeta(spec: RenderSpec): void {
+function renderMeta(rows: Array<[string, string | null]>): void {
   if (!panel) return;
   panel.meta.replaceChildren();
-  const row = (label: string, value: string) => {
+  for (const [label, value] of rows) {
     const r = el("div", "ocs-meta-row");
     r.appendChild(el("span", "ocs-meta-label", label));
     r.appendChild(el("span", "ocs-meta-value", value || "—"));
-    return r;
-  };
-  panel.meta.appendChild(row("Variable", spec.variable));
-  panel.meta.appendChild(row("Units", spec.units));
-  if (spec.temporalResolution) panel.meta.appendChild(row("Period type", spec.temporalResolution));
-  panel.meta.appendChild(row("CRS", spec.crs));
-  if (spec.source) panel.meta.appendChild(row("Source", spec.source));
+    panel.meta.appendChild(r);
+  }
 }
+
+function renderRasterPanel(spec: RenderSpec): void {
+  renderMeta([
+    ["Variable", spec.variable],
+    ["Units", spec.units],
+    ...(spec.temporalResolution ? [["Period type", spec.temporalResolution] as [string, string]] : []),
+    ["CRS", spec.crs],
+    ...(spec.source ? [["Source", spec.source] as [string, string]] : []),
+  ]);
+  renderDimControls(spec.dims, (dim, index, sliding) => {
+    state.selector[dim.key] = index;
+    if (!sliding) return applySelector();
+    window.clearTimeout(_selectDebounce);
+    _selectDebounce = window.setTimeout(applySelector, 120);
+  });
+  renderLegend(buildColormap(state.style.colormapName), state.style.clim, spec.units);
+  renderStyleControls(spec);
+}
+
+let _selectDebounce: number | undefined;
 
 function stepLabel(dim: DimState, i: number): string {
   const v = dim.steps[i];
   return v == null ? String(i) : String(v);
 }
 
-function renderDimControls(spec: RenderSpec): void {
+/** A control per dimension with more than one step; `onChange` gets the step chosen, and
+ * whether it came from a slider being dragged (worth debouncing). */
+function renderDimControls(
+  dims: DimState[],
+  onChange: (dim: DimState, index: number, sliding: boolean) => void,
+): void {
   if (!panel) return;
   panel.dims.replaceChildren();
   // The temporal axis, when bound to GeoLibre's Time Slider (#1448), is driven there — not
   // here — so drop it from our panel to avoid a duplicate time control.
-  const stepping = spec.dims.filter((d) => d.count > 1 && !(d.isTemporal && state.temporalDetach != null));
+  const stepping = dims.filter((d) => d.count > 1 && !(d.isTemporal && state.temporalDetach != null));
   panel.dims.classList.toggle("ocs-hidden", stepping.length === 0);
 
   for (const dim of stepping) {
@@ -711,13 +1031,11 @@ function renderDimControls(spec: RenderSpec): void {
       slider.max = String(dim.count - 1);
       slider.step = "1";
       slider.value = String(dim.index);
-      let debounce: number | undefined;
       slider.addEventListener("input", () => {
         const idx = Number(slider.value);
-        state.selector[dim.key] = idx;
+        dim.index = idx;
         valueEl.textContent = stepLabel(dim, idx);
-        window.clearTimeout(debounce);
-        debounce = window.setTimeout(applySelector, 120);
+        onChange(dim, idx, true);
       });
       block.appendChild(slider);
     } else {
@@ -730,9 +1048,9 @@ function renderDimControls(spec: RenderSpec): void {
       select.value = String(dim.index);
       select.addEventListener("change", () => {
         const idx = Number(select.value);
-        state.selector[dim.key] = idx;
+        dim.index = idx;
         valueEl.textContent = stepLabel(dim, idx);
-        applySelector();
+        onChange(dim, idx, false);
       });
       block.appendChild(select);
     }
@@ -740,16 +1058,18 @@ function renderDimControls(spec: RenderSpec): void {
   }
 }
 
-function renderLegend(spec: RenderSpec): void {
+// A measured range arrives as 36.84123456789; keep four significant digits.
+const formatValue = new Intl.NumberFormat(undefined, { maximumSignificantDigits: 4 }).format;
+
+function renderLegend(colors: string[], clim: [number, number], units: string): void {
   if (!panel) return;
   panel.legend.replaceChildren();
-  const colors = buildColormap(state.style.colormapName);
   const bar = el("div", "ocs-legend-bar");
   bar.style.background = `linear-gradient(to right, ${colors.join(",")})`;
   const scale = el("div", "ocs-legend-scale");
-  scale.appendChild(el("span", undefined, String(state.style.clim[0])));
-  scale.appendChild(el("span", undefined, spec.units || ""));
-  scale.appendChild(el("span", undefined, String(state.style.clim[1])));
+  scale.appendChild(el("span", undefined, formatValue(clim[0])));
+  scale.appendChild(el("span", undefined, units || ""));
+  scale.appendChild(el("span", undefined, formatValue(clim[1])));
   panel.legend.appendChild(bar);
   panel.legend.appendChild(scale);
 }
@@ -776,7 +1096,7 @@ function renderStyleControls(spec: RenderSpec): void {
   cmSelect.addEventListener("change", () => {
     state.style.colormapName = cmSelect.value;
     applyStyle();
-    renderLegend(spec);
+    renderLegend(buildColormap(state.style.colormapName), state.style.clim, spec.units);
   });
   cmRow.appendChild(cmSelect);
   host.appendChild(cmRow);
@@ -797,7 +1117,7 @@ function renderStyleControls(spec: RenderSpec): void {
     if (Number.isFinite(mn) && Number.isFinite(mx) && mn < mx) {
       state.style.clim = [mn, mx];
       applyStyle();
-      renderLegend(spec);
+      renderLegend(buildColormap(state.style.colormapName), state.style.clim, spec.units);
     }
   };
   minInput.addEventListener("change", applyClim);
@@ -867,13 +1187,9 @@ function renderPanel(container: HTMLElement): () => void {
     renderCollectionOptions();
     renderVectorOptions();
   }
-  if (state.spec) {
-    renderMeta(state.spec);
-    renderDimControls(state.spec);
-    renderLegend(state.spec);
-    renderStyleControls(state.spec);
-  }
-  datasetSection.classList.toggle("ocs-hidden", state.spec == null);
+  if (state.spec) renderRasterPanel(state.spec);
+  if (state.table) renderTablePanel(state.table);
+  datasetSection.classList.toggle("ocs-hidden", state.spec == null && state.table == null);
 
   return () => {
     panel = null;
@@ -905,7 +1221,9 @@ export const plugin: GeoLibrePlugin = {
   },
 
   deactivate(app) {
+    datasetLoad++; // a raster or table still loading must not draw once the plugin is off
     removeLayer();
+    removeTable();
     removeAllVectorLayers();
     unregisterPanel?.();
     unregisterPanel = undefined;

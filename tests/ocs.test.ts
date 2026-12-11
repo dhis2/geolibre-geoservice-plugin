@@ -30,8 +30,12 @@ describe("iterateTemporal", () => {
 describe("buildRenderSpec", () => {
   const collection = {
     id: "era5land_temperature_daily",
+    title: "2m temperature (ERA5-Land)",
     keywords: ["stac", "zarr", "ERA5-Land", "t2m"],
-    assets: { zarr: { href: "http://host/zarr/era5land_temperature_daily/", "zarr:zarr_format": 3 } },
+    assets: {
+      zarr: { href: "http://host/zarr/era5land_temperature_daily/", "zarr:zarr_format": 3 },
+      icechunk: { href: "http://host/stac/rasters/era5land_temperature_daily/era5land_temperature_daily.icechunk/" },
+    },
     "proj:code": "EPSG:4326",
     renders: {
       default: {
@@ -51,13 +55,14 @@ describe("buildRenderSpec", () => {
     },
   };
 
-  it("derives variable, clim, crs, units and the dimension controls", () => {
+  it("derives title, variable, clim, crs, units and the dimension controls", () => {
     const spec = buildRenderSpec(collection);
+    expect(spec.title).toBe("2m temperature (ERA5-Land)");
     expect(spec.variable).toBe("t2m");
     expect(spec.clim).toEqual([-30, 40]);
     expect(spec.crs).toBe("EPSG:4326");
     expect(spec.units).toBe("degC");
-    expect(spec.zarrVersion).toBe(3);
+    expect(spec.icechunkHref).toBe(collection.assets.icechunk.href);
     expect(spec.source).toBe("ERA5-Land");
     const t = spec.dims.find((d) => d.key === "t");
     expect(t?.control).toBe("slider");
@@ -71,8 +76,8 @@ describe("buildRenderSpec", () => {
     expect(spec.crs).toBe("EPSG:32633");
   });
 
-  it("throws when the collection has no zarr asset", () => {
-    const noAsset = { ...collection, assets: {} };
-    expect(() => buildRenderSpec(noAsset)).toThrow(/Zarr asset/);
+  it("throws when the collection has no icechunk asset", () => {
+    const noAsset = { ...collection, assets: { zarr: collection.assets.zarr } };
+    expect(() => buildRenderSpec(noAsset)).toThrow(/no Icechunk repository/);
   });
 });

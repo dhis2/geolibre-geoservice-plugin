@@ -6,13 +6,13 @@
 // STAC/JSON documents are dynamic; type them loosely at the boundary.
 type StacJson = Record<string, any>;
 
-export type CollectionKind = "raster" | "vector";
+export type CollectionKind = "raster" | "vector" | "table";
 
 export interface OcsCollectionSummary {
   id: string;
   title: string;
   href: string;
-  /** Raster (GeoZarr) dataset or vector feature collection (GeoParquet + PMTiles). */
+  /** Raster dataset (Icechunk), vector feature collection (GeoParquet + PMTiles) or table dataset. */
   kind: CollectionKind;
 }
 
@@ -51,14 +51,16 @@ export interface DimState {
 
 export interface RenderSpec {
   datasetId: string;
-  zarrHref: string;
+  /** The collection's title, or its id when it has none: the name of its layer in GeoLibre. */
+  title: string;
+  /** The collection's Icechunk repository, read at the branch holding its published version. */
+  icechunkHref: string;
   variable: string;
   clim: [number, number];
   colormapName: string;
   fillValue: number | null;
   crs: string;
   bounds: [number, number, number, number] | null;
-  zarrVersion: number | null;
   units: string;
   source: string | null;
   temporalResolution: string | null;
@@ -208,56 +210,47 @@ export async function fetchInstanceExtent(ocsUrl: string): Promise<InstanceExten
   }
 }
 
-/** Ids of the instance's feature collections, from `<ocsUrl>/features`. Empty when the
- * instance predates feature collections or the request fails. */
-export async function fetchFeatureCollectionIds(ocsUrl: string): Promise<Set<string>> {
-  try {
-    const res = await fetch(`${stripTrailingSlashes(ocsUrl)}/features`);
-    if (!res.ok) return new Set();
-    const data = (await res.json()) as StacJson;
-    const items: StacJson[] = Array.isArray(data.items) ? data.items : [];
-    return new Set(items.map((i) => i.id).filter((id): id is string => typeof id === "string" && id.length > 0));
-  } catch {
-    return new Set();
-  }
+/** What the collections a catalog lists are, by the catalog's id: Open Geo Service groups its
+ * collections into a `rasters`, a `vectors` and a `tables` catalog. */
+const CATALOG_KINDS: Record<string, CollectionKind> = { rasters: "raster", vectors: "vector", tables: "table" };
+
+/** A document's `child` links, each href resolved against the document's own URL: a written
+ * catalog names its children relative to itself. */
+function childLinks(document: StacJson, url: string): { href: string; title: string | null }[] {
+  const links: StacJson[] = Array.isArray(document.links) ? document.links : [];
+  return links
+    .filter((l) => l.rel === "child" && typeof l.href === "string")
+    .map((l) => ({ href: new URL(l.href, url).toString(), title: typeof l.title === "string" && l.title ? l.title : null }));
 }
 
-/** The collection id in a child link: `<ocsUrl>/stac/<id>/collection.json`. */
+/** The collection id in a collection's URL: `.../<id>/collection.json`. */
 function collectionIdFromHref(href: string): string {
-  const segments = stripTrailingSlashes(href).split("/");
+  const segments = stripTrailingSlashes(new URL(href).pathname).split("/");
   if (segments[segments.length - 1] === "collection.json") segments.pop();
   return decodeURIComponent(segments.pop() ?? "");
 }
 
-/** Fetch a catalog's published collections from `<ocsUrl>/stac/catalog.json`. The STAC catalog
- * lists rasters and feature collections alike as `child` links; `/features` says which are
- * vector, so the panel can offer them separately without fetching every collection. */
+/** Fetch the instance's published rasters, feature collections and tables from its STAC catalog,
+ * `<ocsUrl>/stac/catalog.json`, which links one catalog per kind. A collection's kind is the
+ * catalog it is listed in, so no collection is fetched until it is chosen. */
 export async function fetchCatalog(ocsUrl: string): Promise<OcsCollectionSummary[]> {
-  const base = stripTrailingSlashes(ocsUrl);
-  const [res, featureIds] = await Promise.all([fetch(`${base}/stac/catalog.json`), fetchFeatureCollectionIds(base)]);
+  const root = `${stripTrailingSlashes(ocsUrl)}/stac/catalog.json`;
+  const res = await fetch(root);
   if (!res.ok) throw new Error(`STAC catalog fetch failed (HTTP ${res.status})`);
-  const cat = (await res.json()) as StacJson;
-  const links: StacJson[] = Array.isArray(cat.links) ? cat.links : [];
-  return links
-    .filter((l) => l.rel === "child")
-    .map((l): OcsCollectionSummary => {
-      const id = collectionIdFromHref(String(l.href));
-      return {
-        id,
-        title: typeof l.title === "string" && l.title ? l.title : id,
-        href: String(l.href),
-        kind: featureIds.has(id) ? "vector" : "raster",
-      };
-    })
-    .filter((c) => c.id.length > 0);
-}
-
-/** A feature collection has no Zarr asset and declares the STAC table extension or a
- * PMTiles/style asset; a raster has a `zarr` asset. */
-export function isVectorCollection(collection: StacJson): boolean {
-  const assets: StacJson = collection.assets ?? {};
-  if (assets.zarr) return false;
-  return Boolean(assets.tiles || assets.style || collection["table:row_count"] != null);
+  const catalogs = await Promise.all(
+    childLinks((await res.json()) as StacJson, root).map(async (link): Promise<OcsCollectionSummary[]> => {
+      const sub = await fetch(link.href);
+      if (!sub.ok) return [];
+      const catalog = (await sub.json()) as StacJson;
+      const kind = CATALOG_KINDS[String(catalog.id)];
+      if (!kind) return [];
+      return childLinks(catalog, link.href).map((child) => {
+        const id = collectionIdFromHref(child.href);
+        return { id, title: child.title ?? id, href: child.href, kind };
+      });
+    }),
+  );
+  return catalogs.flat().filter((c) => c.id.length > 0);
 }
 
 const DEFAULT_VECTOR_STYLE: VectorStyle = {
@@ -320,7 +313,7 @@ export function buildVectorSpec(collection: StacJson, style: StacJson | null = n
   const attribution = sources.find((s) => typeof s?.attribution === "string")?.attribution ?? null;
   return {
     id: String(collection.id),
-    title: typeof collection.title === "string" && collection.title ? collection.title : String(collection.id),
+    title: collectionTitle(collection),
     pmtilesHref,
     sourceLayers,
     style: vectorStyleFromMapLibre(style),
@@ -330,19 +323,32 @@ export function buildVectorSpec(collection: StacJson, style: StacJson | null = n
   };
 }
 
-/** Fetch a single collection document from `<ocsUrl>/stac/<id>/collection.json`. */
-export async function fetchCollection(ocsUrl: string, datasetId: string): Promise<StacJson> {
-  const base = stripTrailingSlashes(ocsUrl);
-  const res = await fetch(`${base}/stac/${encodeURIComponent(datasetId)}/collection.json`);
-  if (!res.ok) throw new Error(`Collection '${datasetId}' fetch failed (HTTP ${res.status})`);
-  return (await res.json()) as StacJson;
+/** Fetch a collection document from the URL the catalog lists it at, with its asset and link
+ * hrefs resolved against that URL: a written collection names its files relative to itself,
+ * and GeoLibre would otherwise resolve them against its own page. */
+export async function fetchCollection(href: string): Promise<StacJson> {
+  const res = await fetch(href);
+  if (!res.ok) throw new Error(`Collection fetch failed (HTTP ${res.status}): ${href}`);
+  const collection = (await res.json()) as StacJson;
+  const absolute = (item: StacJson): StacJson =>
+    typeof item?.href === "string" ? { ...item, href: new URL(item.href, href).toString() } : item;
+  const assets: StacJson = collection.assets ?? {};
+  return {
+    ...collection,
+    assets: Object.fromEntries(Object.entries(assets).map(([name, asset]) => [name, absolute(asset as StacJson)])),
+    links: Array.isArray(collection.links) ? collection.links.map(absolute) : [],
+  };
+}
+
+function collectionTitle(collection: StacJson): string {
+  return typeof collection.title === "string" && collection.title ? collection.title : String(collection.id);
 }
 
 /** Turn a STAC collection into a render spec for zarr-layer. */
 export function buildRenderSpec(collection: StacJson): RenderSpec {
   const renders: StacJson = collection.renders?.default ?? {};
-  const zarr: StacJson | undefined = collection.assets?.zarr;
-  if (!zarr?.href) throw new Error("No Zarr asset found in this collection");
+  const icechunk: StacJson | undefined = collection.assets?.icechunk;
+  if (!icechunk?.href) throw new Error("This dataset has no Icechunk repository in the catalog.");
 
   const clim: [number, number] = Array.isArray(renders.rescale?.[0])
     ? (renders.rescale[0] as [number, number])
@@ -373,7 +379,6 @@ export function buildRenderSpec(collection: StacJson): RenderSpec {
     Array.isArray(rawBbox) && rawBbox.length === 4 && rawBbox.every((n) => typeof n === "number")
       ? [rawBbox[0], rawBbox[1], rawBbox[2], rawBbox[3]]
       : null;
-  const zarrVersion: number | null = zarr["zarr:zarr_format"] ?? null;
   // Units come from the datacube-standard cube:variables[<var>].unit.
   const units: string = collection["cube:variables"]?.[variable]?.unit ?? "";
   const keywords: string[] = Array.isArray(collection.keywords) ? collection.keywords : [];
@@ -381,5 +386,5 @@ export function buildRenderSpec(collection: StacJson): RenderSpec {
     keywords.find((k) => k !== "zarr" && k !== "stac" && k !== variable && k !== collection.id) ?? null;
   const temporalResolution = temporalResolutionLabel(dimensions);
 
-  return { datasetId: collection.id, zarrHref: zarr.href, variable, clim, colormapName, fillValue, crs, bounds, zarrVersion, units, source, temporalResolution, dims };
+  return { datasetId: collection.id, title: collectionTitle(collection), icechunkHref: icechunk.href, variable, clim, colormapName, fillValue, crs, bounds, units, source, temporalResolution, dims };
 }
