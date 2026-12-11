@@ -388,7 +388,8 @@ async function addVectorLayer(collectionId: string): Promise<boolean> {
   setStatus(`Loading ${collectionId}…`);
   try {
     const collection = await fetchCollection(collectionHref(collectionId));
-    const spec = buildVectorSpec(collection, await fetchVectorStyle(collection));
+    // The written collection's id is kind-prefixed (vectors/<id>); keep the catalog's, which removal uses.
+    const spec = { ...buildVectorSpec(collection, await fetchVectorStyle(collection)), id: collectionId };
     if (!current()) {
       setStatus("");
       return false;
@@ -1220,6 +1221,7 @@ export const plugin: GeoLibrePlugin = {
   },
 
   deactivate(app) {
+    datasetLoad++; // a raster or table still loading must not draw once the plugin is off
     removeLayer();
     removeTable();
     removeAllVectorLayers();
