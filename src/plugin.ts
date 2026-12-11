@@ -563,6 +563,11 @@ function startAtFirstPeriod(dims: DimState[]): void {
 }
 
 /** Where the instance's catalog lists a collection. Every load connects first, which reads the catalog. */
+/** A collection's title from the catalog, or its id when the catalog does not list it. */
+function listedTitle(id: unknown): string {
+  return state.collections.find((c) => c.id === String(id))?.title ?? String(id ?? "");
+}
+
 function collectionHref(id: string): string {
   const listed = state.collections.find((c) => c.id === id);
   if (!listed) throw new Error(`'${id}' is not in this instance's catalog`);
@@ -739,7 +744,7 @@ async function loadTable(datasetId: string, savedSelector?: Record<string, numbe
         index: periods.length - 1,
         isTemporal: true,
       },
-      ...(collections.length > 1 ? [dropdown("collection", "Feature collection", collections.map(String))] : []),
+      ...(collections.length > 1 ? [dropdown("collection", "Feature collection", collections.map(listedTitle))] : []),
       ...(meanings.values.length > 1 ? [dropdown("value", "Value", meanings.values)] : []),
       // A class code reads as its name, from the categorical raster the table was computed from.
       ...choices.map((choice) =>
@@ -886,9 +891,10 @@ function removeTable(): void {
 function renderTablePanel(view: TableView): void {
   const selection = tableSelection(view);
   renderMeta([
-    ["Value", columnLabel(selection.value)],
+    // The built-in schema's column is just "value": naming it says nothing the title does not.
+    ...(selection.value === "value" ? [] : [["Value", columnLabel(selection.value)] as [string, string]]),
     ["Units", view.legend?.units ?? ""],
-    ["Feature collection", String(selection.collection ?? "")],
+    ["Feature collection", listedTitle(selection.collection)],
     ["Periods", `${view.periods[0]?.label} – ${view.periods[view.periods.length - 1]?.label}`],
   ]);
   renderDimControls(view.dims, (_dim, _index, sliding) => {
