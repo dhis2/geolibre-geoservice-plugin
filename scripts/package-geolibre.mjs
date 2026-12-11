@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import archiver from "archiver";
+import { ZipArchive } from "archiver";
 
 const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
 const pluginDir = path.resolve("geolibre-plugin");
@@ -30,7 +30,7 @@ if (fs.existsSync(zipPath)) {
 }
 
 const output = fs.createWriteStream(zipPath);
-const archive = archiver("zip", { zlib: { level: 9 } });
+const archive = new ZipArchive({ zlib: { level: 9 } });
 
 archive.on("warning", (error) => {
   throw error;
