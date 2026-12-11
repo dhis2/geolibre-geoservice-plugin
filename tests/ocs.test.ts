@@ -30,6 +30,7 @@ describe("iterateTemporal", () => {
 describe("buildRenderSpec", () => {
   const collection = {
     id: "era5land_temperature_daily",
+    title: "2m temperature (ERA5-Land)",
     keywords: ["stac", "zarr", "ERA5-Land", "t2m"],
     assets: {
       zarr: { href: "http://host/zarr/era5land_temperature_daily/", "zarr:zarr_format": 3 },
@@ -54,8 +55,9 @@ describe("buildRenderSpec", () => {
     },
   };
 
-  it("derives variable, clim, crs, units and the dimension controls", () => {
+  it("derives title, variable, clim, crs, units and the dimension controls", () => {
     const spec = buildRenderSpec(collection);
+    expect(spec.title).toBe("2m temperature (ERA5-Land)");
     expect(spec.variable).toBe("t2m");
     expect(spec.clim).toEqual([-30, 40]);
     expect(spec.crs).toBe("EPSG:4326");

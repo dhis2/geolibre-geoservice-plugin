@@ -166,7 +166,7 @@ function setStatus(msg: string, isError = false): void {
 // --- rendering --------------------------------------------------------------
 
 function nativeName(spec: RenderSpec): string {
-  return `OCS: ${spec.datasetId}`;
+  return `OCS: ${spec.title}`;
 }
 
 /** Map our render spec + live style into GeoLibre's native addZarrLayer options. */
@@ -210,17 +210,9 @@ function removeLayer(): void {
     state.temporalDetach();
     state.temporalDetach = null;
   }
-  const map = state.app?.getMap?.();
-  if (state.nativeLayerId) {
-    if (map) {
-      try {
-        map.removeLayer(state.nativeLayerId);
-      } catch {
-        /* already gone */
-      }
-    }
-    state.app?.unregisterExternalNativeLayer?.(state.nativeLayerId);
-  }
+  // GeoLibre's Zarr control takes the layer off the map; removing it there first makes the control's
+  // own removal fail with a map error in Diagnostics.
+  if (state.nativeLayerId) state.app?.removeLayer?.(state.nativeLayerId);
   state.nativeLayerId = null;
 }
 
@@ -320,20 +312,8 @@ async function rebuildNative(): Promise<void> {
   const app = state.app;
   const spec = state.spec;
   if (!app?.addZarrLayer || !spec) return;
-  const map = app.getMap?.();
-  if (state.nativeLayerId && map) {
-    try {
-      map.removeLayer(state.nativeLayerId);
-    } catch {
-      /* already gone */
-    }
-    app.unregisterExternalNativeLayer?.(state.nativeLayerId);
-  }
-  // The rebuild mints a new layer id, so re-bind it to the Time Slider (#1448).
-  if (state.temporalDetach) {
-    state.temporalDetach();
-    state.temporalDetach = null;
-  }
+  // The rebuild mints a new layer id, so it is re-bound to the Time Slider below (#1448).
+  removeLayer();
   state.nativeLayerId = await app.addZarrLayer(nativeName(spec), spec.icechunkHref, buildZarrOptions(spec));
   bindToTimeSlider(spec, state.nativeLayerId);
   keepVectorsOnTop(state.nativeLayerId);

@@ -83,6 +83,8 @@ export interface GeoLibreAppAPI {
   deactivatePlugin?: (pluginId: string) => boolean;
   registerExternalNativeLayer?: (layer: GeoLibreExternalNativeLayerRegistration) => void;
   unregisterExternalNativeLayer?: (id: string) => void;
+  /** Removes a layer the way the Layers panel does, from the map and the Layers list; unknown ids are ignored. */
+  removeLayer?: (layerId: string) => void;
   fetchArrayBuffer?: (url: string) => Promise<ArrayBuffer>;
   fitBounds?: (bounds: [number, number, number, number]) => void;
   getMap?: () => GeoLibreMapLike;

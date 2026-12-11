@@ -51,6 +51,8 @@ export interface DimState {
 
 export interface RenderSpec {
   datasetId: string;
+  /** The collection's title, or its id when it has none: the name of its layer in GeoLibre. */
+  title: string;
   /** The collection's Icechunk repository, read at the branch holding its published version. */
   icechunkHref: string;
   variable: string;
@@ -311,7 +313,7 @@ export function buildVectorSpec(collection: StacJson, style: StacJson | null = n
   const attribution = sources.find((s) => typeof s?.attribution === "string")?.attribution ?? null;
   return {
     id: String(collection.id),
-    title: typeof collection.title === "string" && collection.title ? collection.title : String(collection.id),
+    title: collectionTitle(collection),
     pmtilesHref,
     sourceLayers,
     style: vectorStyleFromMapLibre(style),
@@ -336,6 +338,10 @@ export async function fetchCollection(href: string): Promise<StacJson> {
     assets: Object.fromEntries(Object.entries(assets).map(([name, asset]) => [name, absolute(asset as StacJson)])),
     links: Array.isArray(collection.links) ? collection.links.map(absolute) : [],
   };
+}
+
+function collectionTitle(collection: StacJson): string {
+  return typeof collection.title === "string" && collection.title ? collection.title : String(collection.id);
 }
 
 /** Turn a STAC collection into a render spec for zarr-layer. */
@@ -380,5 +386,5 @@ export function buildRenderSpec(collection: StacJson): RenderSpec {
     keywords.find((k) => k !== "zarr" && k !== "stac" && k !== variable && k !== collection.id) ?? null;
   const temporalResolution = temporalResolutionLabel(dimensions);
 
-  return { datasetId: collection.id, icechunkHref: icechunk.href, variable, clim, colormapName, fillValue, crs, bounds, units, source, temporalResolution, dims };
+  return { datasetId: collection.id, title: collectionTitle(collection), icechunkHref: icechunk.href, variable, clim, colormapName, fillValue, crs, bounds, units, source, temporalResolution, dims };
 }
