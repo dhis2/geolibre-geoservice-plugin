@@ -300,23 +300,41 @@ function bindToTimeSlider(spec: RenderSpec, layerId: string): void {
 }
 
 let _styleDebounce: number | undefined;
+let styleChange = 0;
 
 /** Apply live colormap/clim. The native layer has no style setter yet, so rebuild it
  * (debounced) with fresh options. */
-function applyStyle(): void {
+function applyStyle(spec: RenderSpec): void {
+  const styleToken = ++styleChange;
+  const datasetToken = datasetLoad;
+  const app = state.app;
+  const isCurrent = () => styleToken === styleChange && datasetToken === datasetLoad && state.app === app
+    && canStyleRaster(spec);
   window.clearTimeout(_styleDebounce);
-  _styleDebounce = window.setTimeout(() => void rebuildNative(), 200);
+  _styleDebounce = window.setTimeout(() => void rebuildNative(isCurrent), 200);
 }
 
-async function rebuildNative(): Promise<void> {
+async function rebuildNative(isCurrent: () => boolean): Promise<void> {
   const app = state.app;
   const spec = state.spec;
-  if (!app?.addZarrLayer || !spec) return;
-  // The rebuild mints a new layer id, so it is re-bound to the Time Slider below (#1448).
-  removeLayer();
-  state.nativeLayerId = await app.addZarrLayer(nativeName(spec), spec.icechunkHref, buildZarrOptions(spec));
-  bindToTimeSlider(spec, state.nativeLayerId);
-  keepVectorsOnTop(state.nativeLayerId);
+  if (!app?.addZarrLayer || !spec || !isCurrent()) return;
+  // Keep the committed layer and its bindings until its replacement is ready.
+  // GeoLibre creates a distinct native id for each addition.
+  try {
+    const layerId = await app.addZarrLayer(nativeName(spec), spec.icechunkHref, buildZarrOptions(spec));
+    if (!isCurrent()) {
+      app.removeLayer?.(layerId);
+      return;
+    }
+    removeLayer();
+    state.nativeLayerId = layerId;
+    // The user may have stepped the old raster while its replacement was loading.
+    applySelector();
+    bindToTimeSlider(spec, layerId);
+    keepVectorsOnTop(layerId);
+  } catch (err) {
+    if (isCurrent()) setStatus(`Failed to restyle ${spec.title}: ${(err as Error).message}`, true);
+  }
 }
 
 /** Draw the raster. `isCurrent` reports whether this load is still the one the user wants;
@@ -579,13 +597,26 @@ function collectionHref(id: string): string {
 // Bumped by every dataset load and by clearing the dataset, so a load that finishes after
 // the user picked another dataset (or the placeholder) does not draw its layer.
 let datasetLoad = 0;
+let pendingDatasetLoad: number | null = null;
+let committedRaster: RenderSpec | null = null;
+
+function beginDatasetLoad(): number {
+  pendingDatasetLoad = ++datasetLoad;
+  return datasetLoad;
+}
+
+function canStyleRaster(spec: RenderSpec): boolean {
+  // The old controls may still be mounted during a selection. Only the
+  // successfully drawn raster can use them, once the current load settles.
+  return state.spec === spec && committedRaster === spec && pendingDatasetLoad !== datasetLoad;
+}
 
 async function loadDataset(datasetId: string, savedSelector?: Record<string, number>): Promise<void> {
   if (!state.ocsUrl) return;
   if (state.collections.find((c) => c.id === datasetId)?.kind === "table") {
     return loadTable(datasetId, savedSelector);
   }
-  const token = ++datasetLoad;
+  const token = beginDatasetLoad();
   setStatus(`Loading ${datasetId}…`);
   try {
     const collection = await fetchCollection(collectionHref(datasetId));
@@ -599,17 +630,21 @@ async function loadDataset(datasetId: string, savedSelector?: Record<string, num
     state.spec = spec;
     state.style = { colormapName: spec.colormapName, clim: spec.clim, opacity: 1 };
     if (!(await renderLayer(spec, bbox, () => token === datasetLoad))) return;
+    committedRaster = spec;
     renderRasterPanel(spec);
     panel?.datasetSection.classList.remove("ocs-hidden");
     setStatus("");
   } catch (err) {
     if (token === datasetLoad) setStatus(`Failed to load ${datasetId}: ${(err as Error).message}`, true);
+  } finally {
+    if (pendingDatasetLoad === token) pendingDatasetLoad = null;
   }
 }
 
 /** Drop the raster or table layer and hide its panel section, e.g. when the placeholder is chosen. */
 function clearDataset(): void {
   datasetLoad++; // cancels a load still in flight
+  committedRaster = null;
   removeLayer();
   removeTable();
   state.datasetId = null;
@@ -719,7 +754,7 @@ async function loadTable(datasetId: string, savedSelector?: Record<string, numbe
     setStatus("GeoLibre map is not available.", true);
     return;
   }
-  const token = ++datasetLoad;
+  const token = beginDatasetLoad();
   setStatus(`Loading ${datasetId}…`);
   try {
     const collection = await fetchCollection(collectionHref(datasetId));
@@ -763,6 +798,7 @@ async function loadTable(datasetId: string, savedSelector?: Record<string, numbe
     removeLayer();
     removeTable();
     state.spec = null;
+    committedRaster = null;
     state.datasetId = datasetId;
     const title = state.collections.find((c) => c.id === datasetId)?.title ?? datasetId;
     const view: TableView = {
@@ -789,6 +825,8 @@ async function loadTable(datasetId: string, savedSelector?: Record<string, numbe
     setStatus("");
   } catch (err) {
     if (token === datasetLoad) setStatus(`Failed to load ${datasetId}: ${(err as Error).message}`, true);
+  } finally {
+    if (pendingDatasetLoad === token) pendingDatasetLoad = null;
   }
 }
 
@@ -1095,8 +1133,9 @@ function renderStyleControls(spec: RenderSpec): void {
   }
   cmSelect.value = state.style.colormapName;
   cmSelect.addEventListener("change", () => {
+    if (!canStyleRaster(spec)) return;
     state.style.colormapName = cmSelect.value;
-    applyStyle();
+    applyStyle(spec);
     renderLegend(buildColormap(state.style.colormapName), state.style.clim, spec.units);
   });
   cmRow.appendChild(cmSelect);
@@ -1113,11 +1152,12 @@ function renderStyleControls(spec: RenderSpec): void {
   maxInput.type = "number";
   maxInput.value = String(state.style.clim[1]);
   const applyClim = () => {
+    if (!canStyleRaster(spec)) return;
     const mn = Number(minInput.value);
     const mx = Number(maxInput.value);
     if (Number.isFinite(mn) && Number.isFinite(mx) && mn < mx) {
       state.style.clim = [mn, mx];
-      applyStyle();
+      applyStyle(spec);
       renderLegend(buildColormap(state.style.colormapName), state.style.clim, spec.units);
     }
   };
@@ -1223,6 +1263,7 @@ export const plugin: GeoLibrePlugin = {
 
   deactivate(app) {
     datasetLoad++; // a raster or table still loading must not draw once the plugin is off
+    committedRaster = null;
     removeLayer();
     removeTable();
     removeAllVectorLayers();
