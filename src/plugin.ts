@@ -634,25 +634,34 @@ async function withoutUndrawableTables(collections: OcsCollectionSummary[]): Pro
   return collections.filter((_, i) => drawable[i]);
 }
 
-async function connect(ocsUrl: string): Promise<void> {
+let connectionLoad = 0;
+
+async function connect(ocsUrl: string): Promise<number | null> {
+  const token = ++connectionLoad;
   const next = ocsUrl.trim();
   // Layers from another instance would no longer match the panel; drop them.
   if (next !== state.ocsUrl) {
     removeAllVectorLayers();
     clearDataset();
+    state.collections = [];
+    state.instanceExtent = null;
+    renderCollectionOptions();
+    renderVectorOptions();
   }
   state.ocsUrl = next;
   if (!state.ocsUrl) {
     setStatus("Enter an Open Geo Service URL.", true);
-    return;
+    return null;
   }
   setStatus("Connecting…");
   try {
     const [listed, extent] = await Promise.all([
-      fetchCatalog(state.ocsUrl),
-      fetchInstanceExtent(state.ocsUrl),
+      fetchCatalog(next),
+      fetchInstanceExtent(next),
     ]);
+    if (token !== connectionLoad) return null;
     const collections = await withoutUndrawableTables(listed);
+    if (token !== connectionLoad) return null;
     state.collections = collections;
     state.instanceExtent = extent;
     renderCollectionOptions();
@@ -669,9 +678,29 @@ async function connect(ocsUrl: string): Promise<void> {
       ...(vectors ? [`${vectors} boundary layers`] : []),
     ];
     setStatus(collections.length ? `${where}${parts.join(", ")}` : `${where}no published datasets`);
+    return token;
   } catch (err) {
-    setStatus(`Could not reach ${state.ocsUrl}/stac/catalog.json: ${(err as Error).message}`, true);
+    if (token === connectionLoad) setStatus(`Could not reach ${next}/stac/catalog.json: ${(err as Error).message}`, true);
+    return null;
   }
+}
+
+async function restoreInstance(
+  ocsUrl: string,
+  dataset: string | null | undefined,
+  features: string[],
+  selector?: Record<string, number>,
+): Promise<void> {
+  const token = await connect(ocsUrl);
+  if (token !== connectionLoad) return;
+  if (dataset) await loadDataset(dataset, selector);
+  if (token !== connectionLoad) return;
+  restoreVectorSelection(features);
+  for (const id of features) {
+    if (token !== connectionLoad) return;
+    await addVectorLayer(id);
+  }
+  if (token === connectionLoad) renderVectorOptions();
 }
 
 // --- table datasets ---------------------------------------------------------
@@ -1221,6 +1250,7 @@ export const plugin: GeoLibrePlugin = {
   },
 
   deactivate(app) {
+    connectionLoad++;
     datasetLoad++; // a raster or table still loading must not draw once the plugin is off
     removeLayer();
     removeTable();
@@ -1238,11 +1268,7 @@ export const plugin: GeoLibrePlugin = {
     const dataset = params.get(DATASET_PARAM);
     const features = (params.get(FEATURES_PARAM) ?? "").split(",").map((f) => f.trim()).filter(Boolean);
     if (ocsUrl) {
-      await connect(ocsUrl);
-      if (dataset) await loadDataset(dataset);
-      restoreVectorSelection(features);
-      for (const id of features) await addVectorLayer(id);
-      renderVectorOptions();
+      await restoreInstance(ocsUrl, dataset, features);
     }
   },
 
@@ -1261,12 +1287,7 @@ export const plugin: GeoLibrePlugin = {
     if (typeof s.ocsUrl === "string" && s.ocsUrl) {
       const savedSelector = s.selector && typeof s.selector === "object" ? s.selector : undefined;
       const features = Array.isArray(s.features) ? s.features.filter((f): f is string => typeof f === "string") : [];
-      void connect(s.ocsUrl).then(async () => {
-        if (s.datasetId) await loadDataset(s.datasetId, savedSelector);
-        restoreVectorSelection(features);
-        for (const id of features) await addVectorLayer(id);
-        renderVectorOptions();
-      });
+      void restoreInstance(s.ocsUrl, s.datasetId, features, savedSelector);
     }
   },
 };
