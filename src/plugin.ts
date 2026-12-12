@@ -344,13 +344,14 @@ async function renderLayer(
   // Render through the host's own zarr-layer (GeoLibre 2.4+, #1447; Icechunk 3.13+, #3831): native Layers and
   // Style-panel integration, CRS from proj4, and no second copy of the renderer and its
   // WebAssembly codecs in this bundle.
-  state.nativeLayerId = await app.addZarrLayer(nativeName(spec), spec.icechunkHref, buildZarrOptions(spec));
+  const layerId = await app.addZarrLayer(nativeName(spec), spec.icechunkHref, buildZarrOptions(spec));
   if (!isCurrent()) {
-    removeLayer();
+    app.removeLayer?.(layerId);
     return false;
   }
-  bindToTimeSlider(spec, state.nativeLayerId);
-  keepVectorsOnTop(state.nativeLayerId);
+  state.nativeLayerId = layerId;
+  bindToTimeSlider(spec, layerId);
+  keepVectorsOnTop(layerId);
 
   // Keep the current view while the instance extent is reasonably framed (the user is
   // looking at the country); re-frame the dataset if we've navigated off it or zoomed so
